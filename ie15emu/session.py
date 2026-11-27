@@ -164,11 +164,20 @@ PULSE_ECHO_TTL = 5.0       # с: сколько ждём эхо своего п�
 CHECK_INTERVAL = 60.0      # секунд между проверками (0 — выключено)
 
 
+# Баннер SIMH Э100-25: «ELECTRONICA-100-25 simulator V4.0-0 Current».
+# Ищем по названию машины, а не по хвосту строки: регистр и разделители
+# в сборках SIMH разнятся («ELECTRONICA 100-25», «E100-25»).
+_E10025_PATTERN = (rb"electronica[\s\-]*100[\s\-]*25"
+                   rb"|\bE[\s\-]*100[\s\-]*25\b")
+BANNER_E10025 = re.compile(_E10025_PATTERN, re.IGNORECASE)
+E10025_STATUS = "ПВС (Э100-25)"   # верхнее служебное поле при этом баннере
+
 # Баннер tmxr/telnet SIMH: «CONNECTED TO THE PDP-11/70 SIMULATOR TTY
 # DEVICE, LINE 3», «ENCODING IS RAW», «WRU …», дата-время, «From 10.0.0.1».
 # Он идёт в строку состояния над кадром, а не в кадр ЭВМ.
 BANNER_LINE = re.compile(
-    rb"simulator\s+tty\s+device"           # … TTY DEVICE, LINE N
+    _E10025_PATTERN +                       # … SIMH Э100-25
+    rb"|simulator\s+tty\s+device"           # … TTY DEVICE, LINE N
     rb"|encoding\s+is\s+\S+"               # … RAW / UTF-8 / KOI-7
     rb"|connected\s+to\s+dks"              # тип линии ДКС
     rb"|prompt\s+character"                # приглашение терминала
@@ -182,6 +191,7 @@ BANNER_MODE = ((rb"raw", "RAW"), (rb"utf-?8", "UNICODE"),
 # начала служебных строк баннера: по ним решаем, стоит ли ждать перевода
 # строки (если не начинается на них — это уже выдача ЭВМ, отдаём сразу)
 BANNER_HEADS = (b"connected", b"encoding", b"wru", b"prompt", b"from",
+                b"electronica", b"e100",
                 b"sun", b"mon", b"tue", b"wed", b"thu", b"fri", b"sat")
 
 
@@ -218,9 +228,15 @@ def _looks_like_utf8(data: bytes) -> bool:
 
 
 def _banner_open(line: bytes) -> bool:
-    """Похоже ли начало строки на начало строки баннера."""
+    """Похоже ли начало строки на начало строки баннера.
+
+    Сравнение в обе стороны: кусок может быть как началом образца
+    («conn…»), так и целым началом строки с хвостом («connected to …»)
+    — баннер SIMH приходит и порциями, а не только целыми строками.
+    """
     low = line.strip().lower()
-    return not low or any(h.startswith(low) for h in BANNER_HEADS)
+    return not low or any(h.startswith(low) or low.startswith(h)
+                          for h in BANNER_HEADS)
 
 
 class TerminalSession:
@@ -289,6 +305,7 @@ class TerminalSession:
         self.line_no: int | None = None      # «TTY DEVICE, LINE N»
         self.line_mode = ""          # RAW | UNICODE | JCUKEN
         self.machine = ""            # номер ЭВМ (из конфига, пусто — не показываем)
+        self.machine_name = ""       # тип ЭВМ из баннера SIMH («Э100-25»)
         self.peer = ""               # адрес, с которого пришли («From …»)
         self.banner_seen = False     # баннер линии («CONNECTED TO …») пришёл
         self.line_lost = False       # линия потеряна (таймаут/разрыв SSH):
@@ -2245,9 +2262,14 @@ class TerminalSession:
         if not self.banner_seen and (
                 BANNER_LINE_NO.search(buf)
                 or re.search(rb"encoding\s+is\s+\S+", buf, re.IGNORECASE)
-                or b"Connected to DKS" in buf):
+                or b"Connected to DKS" in buf
+                or BANNER_E10025.search(buf)):
             self.banner_seen = True
             changed = True
+        if BANNER_E10025.search(buf):
+            if self.machine_name != E10025_STATUS:
+                self.machine_name = E10025_STATUS
+                changed = True
         if b"Connected to DKS" in buf:
             if self.line_type != LINE_TYPE_DKS:
                 self.line_type = LINE_TYPE_DKS
@@ -2281,10 +2303,10 @@ class TerminalSession:
     def _update_status(self) -> None:
         """Собрать строку состояния линии над кадром.
 
-        Тип линии (КВУ/ДКС) и номер терминала — из баннера SIMH, канал —
-        фактический telnet-порт подключения, номер ЭВМ — из конфига
-        ([line] machine, пусто — не показываем), режим — объявленный
-        линией (raw / unicode / jcuken), справа — дата и время.
+        Тип линии (КВУ/ДКС), номер терминала и тип машины (Э100-25) — из
+        баннера SIMH, канал — фактический telnet-порт подключения, номер
+        ЭВМ — из конфига ([line] machine, пусто — не показываем), режим —
+        объявленный линией (raw / unicode / jcuken), справа — дата и время.
         """
         link = self.link
         sc = self.parser.screen
@@ -2295,6 +2317,10 @@ class TerminalSession:
             # сообщение о подключении так и не пришло — линия не «отошла»:
             # показываем прямо в строке состоянии, в кадр не пишем
             cells.append(mk(("ПРОВЕРЬ ЛИНИЮ!", "off")))
+        if self.machine_name:
+            # тип машины распознан по баннеру SIMH (Э100-25) — вместо
+            # предупреждения «ПРОВЕРЬ ЛИНИЮ!» видно, кто отвечает на линии
+            cells.append(mk((self.machine_name, "state")))
         # типа линии (КВУ/ДКС) здесь нет: состояние линии — только в
         # подвале, ячейка «ЛИНИЯ=» (см. _update_service). Здесь номера,
         # канал и режим.
