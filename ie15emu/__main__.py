@@ -30,6 +30,7 @@ from .session import CHECK_INTERVAL, DEFAULT_BUFFER, PULSE_INTERVAL, TerminalSes
 from .undo import DEFAULT_UNDO
 
 from .hardterm import Output
+from .rawterm import RawInput
 
 DRAW_MIN_GAP = 0.015   # с, минимальный интервал между кадрами
                        # (защита от потока перерисовок при мыши)
@@ -392,8 +393,6 @@ def run_line(parser: Parser, url: str, png: str | None,
              rus_layout: bool = True,
              **linkkw) -> None:
     import os
-    import termios
-    import tty
 
     try:
         link = open_link(url, **linkkw)
@@ -474,17 +473,14 @@ def run_line(parser: Parser, url: str, png: str | None,
     if feed:
         session.emit(session.key_bytes(feed))
 
-    fd = sys.stdin.fileno() if sys.stdin.isatty() else None
-    old = termios.tcgetattr(fd) if fd is not None else None
+    # Клавиатура в необработанном режиме: POSIX — termios/tty + select,
+    # Windows — VT-режим консоли и фоновый поток (см. ie15emu.rawterm).
+    kb = RawInput().open()
     csi_u = False
     mouse = False
     bracketed = False           # вставка в квадратных скобках (2004)
     kb_head = b""               # ввод, съеденный пробой CSI-u (см. ниже)
-    if fd is not None:
-        # TCSADRAIN, а не TCSAFLUSH: сброс входящего ввода на старте
-        # затирал всё, что пользователь успел ввести/вставить до cbreak
-        # (вставка «в первые мгновения» терялась целиком)
-        tty.setcbreak(fd, termios.TCSADRAIN)
+    if kb.active:
         # управляющие последовательности терминалу (буфер обмена OSC52):
         # тот же вывод, которым ниже включаются мышь и CSI-u
         session.term_write = _esc
@@ -510,13 +506,11 @@ def run_line(parser: Parser, url: str, png: str | None,
         # «ESC [ ? флаги u» — тогда просим кодировать нажатия с
         # модификаторами отдельно (ctrl+Б перестаёт дублировать знак)
         try:
-            sys.stdout.buffer.write(b"\x1b[?u")
-            sys.stdout.buffer.flush()
-            if select.select([fd], [], [], 0.25)[0]:
-                probe = os.read(fd, 32)
+            _esc(b"\x1b[?u")
+            if kb.ready(0.25):
+                probe = kb.read(32)
                 if probe.startswith(b"\x1b[?") and probe.endswith(b"u"):
-                    sys.stdout.buffer.write(b"\x1b[>1u")
-                    sys.stdout.buffer.flush()
+                    _esc(b"\x1b[>1u")
                     csi_u = True
                 elif probe:
                     # это не ответ протокола, а НАСТОЯЩИЙ ввод —
@@ -586,26 +580,28 @@ def run_line(parser: Parser, url: str, png: str | None,
                 # без этого крутился бы впустую.
                 fds = [link_fd] if (link_fd is not None
                                     and not session.hold) else []
-                if fd is not None:
-                    fds.append(fd)
+                # POSIX: клавиатуру держим в общем select — ввод отзывчив
+                # (Windows: консоль в select нельзя, kb.ready смотрит очередь)
+                if kb.fd is not None and kb.selectable:
+                    fds.append(kb.fd)
                 if fds:
                     ready = select_ready(fds, 0.05)
                 else:
                     ready = []
                     time.sleep(0.05)
                 dirty = False
-                kb_ready = fd is not None and fd in ready
+                kb_ready = kb.ready(0)
                 if kb_ready:
                     # Дочитать весь накопившийся ввод за эту итерацию:
                     # по 256 байт на шаг вставка шла бы ползком — каждый
                     # шаг оплачивался ожиданием link.recv() (блокирующий
                     # таймаут сокета линии), ~150 мс на чтение
                     while True:
-                        chunk = os.read(fd, 256)
+                        chunk = kb.read(256)
                         if not chunk:
                             break
                         _key_chunk(chunk)
-                        if not select.select([fd], [], [], 0)[0]:
+                        if not kb.ready(0):
                             break
                 if not getattr(link, "owns_stdin", False) \
                         and not session.line_lost and not session.hold:
@@ -658,8 +654,8 @@ def run_line(parser: Parser, url: str, png: str | None,
                     # терминал получает поток полных перерисовок). Пропуск
                     # ограничен 15 мс и только когда данные уже ждут.
                     now = time.monotonic()
-                    if fd is not None and now - last_draw < DRAW_MIN_GAP:
-                        if select.select([fd], [], [], 0)[0]:
+                    if kb.active and now - last_draw < DRAW_MIN_GAP:
+                        if kb.ready(0):
                             continue
                     OUT.write(text_screen(parser))
                     OUT.flush()
@@ -686,7 +682,7 @@ def run_line(parser: Parser, url: str, png: str | None,
     finally:
         if take_fit:
             fit.restore_saved()
-        if fd is not None:
+        if kb.active:
             if mouse:
                 _esc(b"\x1b[?1006l\x1b[?1002l\x1b[?1000l")
             if bracketed:
@@ -694,8 +690,7 @@ def run_line(parser: Parser, url: str, png: str | None,
             if csi_u:
                 sys.stdout.write("\x1b[<1u")
             sys.stdout.write("\x1b[?25h")
-        if old is not None and fd is not None:
-            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        kb.close()                    # POSIX: вернуть режим; Windows: VT off
         if keylog:
             # чем закончился сеанс — по журналу видно причину «обрыва»
             keylog.write(f"=== конец: {end_reason or 'прерван'} "

@@ -222,6 +222,15 @@ def test_session_marks_line_lost_when_bridge_dies():
 
 
 if __name__ == "__main__":
-    import pytest
-
-    sys.exit(pytest.main([__file__, "-v"]))
+    # Запуск без pytest: тесты тут без фикстур. Без paramiko мост не поднять
+    # (SSHLink его требует) — честно пропускаем, а не падаем.
+    try:
+        import paramiko                     # noqa: F401
+    except ImportError:
+        print("пропуск: нет paramiko (pip install paramiko)")
+        sys.exit(0)
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            fn()
+            print(f"ok  {name}")
+    print("все проверки пройдены")

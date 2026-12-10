@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import select
+import socket
 import sys
 import time
 import unittest
@@ -33,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ie15emu.charset import Charset, normalize_line_bytes
 from ie15emu.link import IacStripper
-from ie15emu.link import LinkError, TCPLink
+from ie15emu.link import LinkError, TCPLink, parse_port_spec
 from ie15emu.parser import Parser
 from ie15emu.render import to_text
 
@@ -56,6 +57,23 @@ def fold(s: str) -> str:
     return s.upper().translate(HOMOGLYPH)
 
 
+def line_reachable() -> bool:
+    """Быстрая проверка: принимает ли хоть один порт TCP-соединение.
+
+    На Windows закрытый локальный порт не отказывает мгновенно, а ждёт
+    таймаут: полный перебор 21 линии через TCPLink занял бы ~минуту, и
+    тест «висел» вместо честного пропуска. Здесь — несколько первых
+    портов с коротким таймаутом.
+    """
+    for p in parse_port_spec(PORT)[:3]:
+        try:
+            socket.create_connection((HOST, p), timeout=0.4).close()
+            return True
+        except OSError:
+            continue
+    return False
+
+
 class Besm6Live(unittest.TestCase):
     """Одна сессия на весь класс: линия не любит частых переподключений."""
 
@@ -65,7 +83,11 @@ class Besm6Live(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         # PORT — спецификация («4202-4223»): TCPLink сам обойдёт занятые
-        # линии («Line connection busy») и возьмёт первую свободную
+        # линии («Line connection busy») и возьмёт первую свободную.
+        # Сначала — быстрая проверка: без неё перебор мёртвых портов на
+        # Windows ждёт таймаут на каждом и тест «висит» вместо пропуска.
+        if not line_reachable():
+            raise unittest.SkipTest(f"БЭСМ-6 недоступна на {HOST}:{PORT}")
         try:
             link = TCPLink(HOST, PORT, timeout=3.0, probe=2.0)
         except LinkError as e:

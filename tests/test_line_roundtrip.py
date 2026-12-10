@@ -27,7 +27,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from ie15emu.keyboard import KEY_SEND
-from ie15emu.link import LinkError, SSHLink, TCPLink
+from ie15emu.link import LinkError, SSHLink, TCPLink, parse_port_spec
 from ie15emu.parser import Parser
 from ie15emu.session import MODE_HOST, MODE_LOCAL, TerminalSession
 
@@ -37,17 +37,21 @@ BRIDGE_PORT = 2222
 
 
 def besm6_alive() -> bool:
-    # PORT — спецификация («4202-4204»): проверяем через TCPLink, он сам
-    # обоймёт занятые линии; «connection refused» на всех — только тогда
-    # считается, что БЭСМ-6 нет
-    try:
-        TCPLink(HOST, PORT, timeout=2.0, probe=1.0).close()
-        return True
-    except LinkError:
-        # занятая линия тоже означает живой эмулятор
-        return True
-    except OSError:
-        return False
+    # Жив ли эмулятор БЭСМ-6: достаточно, чтобы хотя бы один порт принял
+    # TCP-соединение — пусть даже линия занята (SIMH ответит «busy» и
+    # закроет сокет). Отказ/таймаут на всех портах = эмулятора нет.
+    #
+    # Проверяем лишь несколько первых портов с коротким таймаутом: на
+    # Windows закрытый локальный порт не отказывает мгновенно, а ждёт
+    # таймаут, и полный перебор 21 линии занял бы минуты — тест «зависал»
+    # вместо пропуска.
+    for p in parse_port_spec(PORT)[:3]:
+        try:
+            socket.create_connection((HOST, p), timeout=0.4).close()
+            return True
+        except OSError:
+            continue
+    return False
 
 
 BUSY_PATS = (b"busy", b"no free terminal")

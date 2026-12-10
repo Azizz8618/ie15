@@ -18,9 +18,10 @@ def test_sshlink_parses_ports_like_tcp():
     # регрессия: разбор портов в SSHLink потерялся — конструктор падал с
     # NameError до первой попытки подключения. Проверяем, что перебор
     # портов идёт и неудача честно объявляется LinkError.
-    pytest = __import__("pytest")
-    if pytest.importorskip("paramiko", reason="нужен paramiko") is None:
-        return
+    try:
+        import paramiko                     # noqa: F401
+    except ImportError:
+        return                              # без paramiko SSHLink не поднять
     try:
         SSHLink("127.0.0.1", "1,2-3", user="test", timeout=0.3)
         raise AssertionError("ожидалась ошибка подключения")
@@ -92,6 +93,29 @@ class _Server:
         self.sock.close()
 
 
+def _dead_port(avoid=frozenset()) -> int:
+    """Порт, на котором точно никто не слушает (проверено connect'ом).
+
+    Нельзя брать «соседний» порт (``s.port + 1``): на Windows он легко
+    оказывается занят другим процессом, и тест «мёртвых» линий ложно
+    считает линию живой.
+    """
+    for _ in range(50):
+        s = socket.socket()
+        try:
+            s.bind(("127.0.0.1", 0))
+            p = s.getsockname()[1]
+        finally:
+            s.close()
+        if p in avoid:
+            continue
+        try:
+            socket.create_connection(("127.0.0.1", p), 0.2).close()
+        except OSError:
+            return p                    # никто не ответил — порт мёртв
+    raise RuntimeError("не нашёл свободного порта")
+
+
 def test_scan_skips_busy_ports():
     busy = _Server("busy")
     free = _Server("free")
@@ -126,12 +150,13 @@ def test_all_busy_message():
 
 
 def test_unreachable_only():
-    s = _Server("busy")
-    dead = s.port + 1                     # заведомо никого не слушаем
-    s.close()                              # освободили свой порт — оба мертвы
+    # Два заведомо мёртвых порта: TCPLink обязан честно сказать, что
+    # свободной линии нет, а не принять мёртвый порт за живую линию.
+    dead1 = _dead_port()
+    dead2 = _dead_port(avoid={dead1})
     try:
-        TCPLink("127.0.0.1", [dead, s.port], timeout=0.5, probe=0.5)
-        assert False
+        TCPLink("127.0.0.1", [dead1, dead2], timeout=0.5, probe=0.5)
+        assert False, "ожидался LinkError"
     except LinkError as e:
         assert "недоступны" in str(e) or "нет свободной" in str(e)
 

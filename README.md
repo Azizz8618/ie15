@@ -192,6 +192,9 @@ ie15emu/          ядро эмулятора
   link.py         линия связи: TCP / SSH (direct-tcpip к линиям SIMH или
                   exec-мост ssh_bridge.py) / stdio; порты — число,
                   список, диапазон с пропуском занятых
+  rawterm.py      необработанный ввод терминала: POSIX (termios/select) и
+                  Windows (VT-режим консоли + фоновый поток) — см. «Windows»
+  hardterm.py     вывод на «жёсткий» терминал (транслитерация кириллицы)
   render.py       рендер в ANSI и PNG по глифам ПЗУ
   __main__.py     CLI
 rom/              дампы ПЗУ реального устройства
@@ -271,6 +274,27 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
 Ярлык «Электроника 15ИЭ (терминал)» запускает `ie15.cmd` в окне консоли.
+
+### Windows: необработанный ввод и VT-консоль
+
+Интерактивный сеанс читает клавиши по мере нажатия, а не по строкам.
+На POSIX это `termios`/`tty` + `select`; на **нативном Windows** (python.org,
+mingw) ни `termios`, ни `select` по консоли нет — раньше сеанс падал уже на
+`import termios`. Платформенная разница спрятана в `ie15emu/rawterm.py`:
+
+* **POSIX** (в т.ч. сборки MSYS2/Cygwin, где `os.name == "posix"`) — прежний
+  путь `termios`/`tty` + `select`/`os.read`;
+* **Windows** (`os.name == "nt"`) — консоль переводится в режим VT
+  (`ENABLE_VIRTUAL_TERMINAL_INPUT` на входе и
+  `ENABLE_VIRTUAL_TERMINAL_PROCESSING` на выходе), а ввод собирает фоновый
+  поток (select с консолью на Windows не работает).  В VT-режиме стрелки и
+  F-клавиши приходят теми же escape-последовательностями, что и на POSIX,
+  поэтому общий `decode_keys` разбирает их одинаково.  При выходе исходный
+  режим консоли восстанавливается.
+
+`ie15.cmd` дополнительно включает UTF-8 (`PYTHONUTF8`, `chcp 65001`) и ищет
+`py`/`python` 3.10+; кириллица и псевдографика на Windows-консоли выводятся
+через `WriteConsoleW` (Python 3.6+), поэтому шрифт консоли их показывает.
 
 ## Конфигурация (ie15.conf)
 
