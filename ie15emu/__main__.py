@@ -909,7 +909,7 @@ def run_headless(parser: Parser, url: str, feed: str | None, dump: str | None,
                  mode: str = "host", layout: str | None = None,
                  keymap: dict[str, str] | None = None, machine: str = "",
                  check: float = CHECK_INTERVAL,
-                 rus_layout: bool = True,
+                 rus_layout: bool = True, feed_pace: float = 0.0,
                  **linkkw) -> None:
     """Работа без окна терминала: ни панели, ни справки, ни мыши.
 
@@ -928,23 +928,63 @@ def run_headless(parser: Parser, url: str, feed: str | None, dump: str | None,
     # проверка живости линии (моста) — как и в интерактивном сеансе
     term.session.check_interval = max(0.0, float(check))
     term.session._check_next = time.time() + term.session.check_interval
+    closed_by_machine = ""
     try:
         if feed:
-            # в «АВТОНОМНО» набранное без ПЕРЕДАЧИ в линию не уходит
-            term.type(feed, send=mode != "host")
+            # в «АВТОНОМНО» набранное без ПЕРЕДАЧИ в линию не уходит.
+            # ЭВМ может закрыть линию прямо во время ввода (например, HALT
+            # в конце программы) — кадр всё равно берём из уже принятого.
+            #
+            # При --feed-pace>0 дробим ввод по ПР и после каждой строки
+            # ждём, пока ЭВМ кончит печатать ответ (drain).  Сквозной ввод
+            # всех знаков подряд теряет знаки: пока машина выдаёт строку,
+            # её буфер ввода переполняется и часть знаков пропадает (напр.
+            # `PROBA` → `PRO` + `.BA`).  При drained-вводе каждый следующий
+            # запрос набирается только после тишины линии.
+            try:
+                if feed_pace > 0:
+                    # и ПР, и LF — концы строк; нормализуем к \n перед split
+                    rows = feed.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+                    if rows and rows[-1] == "":
+                        rows.pop()          # завершающий ПР — не пустая строка
+                    for row in rows:
+                        term.type(row + "\r", send=mode != "host")
+                        # ждём тишины: ответ ЭВМ на предыдущий запрос
+                        try:
+                            term.drain(quiet=0.3, timeout=feed_pace)
+                        except (LinkError, OSError):
+                            raise
+                else:
+                    term.type(feed, send=mode != "host")
+            except (LinkError, OSError) as e:
+                closed_by_machine = str(e)
+                say(f"[линия] ЭВМ закрыла линию во время ввода: {e}")
         if dump is None:
             if want_status:
                 say(term.status())
             deadline = time.time() + seconds
             while seconds <= 0 or time.time() < deadline:
-                term.pump()
+                try:
+                    term.pump()
+                except (LinkError, OSError):
+                    break
             return
-        if wait > 0:
-            term.wait_quiet(quiet=0.5, timeout=wait)
+        if wait > 0 and not closed_by_machine:
+            try:
+                term.wait_quiet(quiet=0.5, timeout=wait)
+            except (LinkError, OSError) as e:
+                closed_by_machine = str(e)
+                say(f"[линия] ЭВМ закрыла линию до дампа: {e}")
+        # Кадр берём из буфера парсера: он уже заполнен принятыми байтами,
+        # даже если линия закрылась.  Это позволяет получить последний
+        # устойчивый экран вместо пустого файла/трейсбека.
         lines = frame_lines(term.parser)
         hist = history_text(term.parser)
         if want_status:
-            lines = [term.status(), ""] + lines
+            status = term.status()
+            if closed_by_machine:
+                status += " | ЛИНИЯ ЗАКРЫТА ЭВМ"
+            lines = [status, ""] + lines
         out = "\n".join(lines) + "\n"
         if wait > 0 and hist:               # что было на экране до прокрутки
             out += "\n--- ушло с экрана (хвост истории) ---\n" + hist + "\n"
@@ -954,7 +994,8 @@ def run_headless(parser: Parser, url: str, feed: str | None, dump: str | None,
         else:
             with open(dump, "w", encoding="utf-8") as f:
                 f.write(out)
-            say(f"[кадр] записан в {dump} ({len(lines)} строк)")
+            say(f"[кадр] записан в {dump} ({len(lines)} строк)"
+                + ("; линия закрыта ЭВМ" if closed_by_machine else ""))
     finally:
         term.close()
 
@@ -975,6 +1016,10 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--script", choices=["demo"],
                     help="без сети: прогнать встроенный скрипт")
     ap.add_argument("--feed", help="строка, отправить в линию после подключения")
+    ap.add_argument("--feed-pace", type=float, default=0.0, metavar="СЕК",
+                    help="после каждой ПР в --feed ждать тишины линии до СЕК "
+                         "(0 — не ждать); убирает потерю знаков при быстром "
+                         "наборе, когда ЭВМ ещё печатает предыдущий ответ")
     ap.add_argument("--seconds", type=float, default=0.0,
                     help="длительность сеанса в секундах: по умолчанию 0 — "
                          "до Ctrl-C (сеанс сам не закрывается); "
@@ -1108,7 +1153,7 @@ def main(argv: list[str] | None = None) -> None:
                          mode=args.mode, layout=layout,
                          keymap=args.keymap, machine=args.machine or "",
                          check=float(args.check),
-                         rus_layout=rus_layout,
+                         rus_layout=rus_layout, feed_pace=float(args.feed_pace),
                          password=args.password, keyfile=args.keyfile)
         else:
             run_line(parser, args.line, args.png, args.seconds,
